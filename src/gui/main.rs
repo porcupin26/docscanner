@@ -95,12 +95,27 @@ enum Msg {
 #[derive(Clone, Copy, PartialEq)]
 enum ExportKind {
     Pdf,
+    SearchablePdf,
     Jpeg,
     Png,
     Text,
 }
 
 impl ExportKind {
+    /// The "Save as" menu, in order: (kind, label, hover text).
+    const MENU: [(ExportKind, &'static str, &'static str); 5] = [
+        (ExportKind::Pdf, "📄 PDF…", "All pages in one PDF"),
+        (ExportKind::SearchablePdf, "🔍 Searchable PDF (OCR)…", "PDF with recognised text embedded, so it can be searched and copied"),
+        (ExportKind::Jpeg, "🖼 JPG images…", "One JPEG per page, using the JPEG quality setting"),
+        (ExportKind::Png, "🖼 PNG images…", "One lossless PNG per page"),
+        (ExportKind::Text, "📝 Text (Markdown)…", "Recognised text of all pages"),
+    ];
+
+    fn label(self) -> &'static str {
+        Self::MENU.iter().find(|(k, _, _)| *k == self).map_or("", |(_, label, _)| label)
+    }
+
+
     fn image_ext(self) -> Option<&'static str> {
         match self {
             ExportKind::Jpeg => Some("jpg"),
@@ -205,7 +220,8 @@ struct App {
     quality: u8,
     scan: ScanUi,
     right_tab: RightTab,
-    ocr_on_export: bool,
+    /// The last format chosen in "Save as", repeated by Ctrl+E.
+    last_export: ExportKind,
     ocr_cfg: OcrConfig,
     /// Installed Ollama vision models; `None` until fetched.
     ocr_models: Option<Result<Vec<String>, String>>,
@@ -280,7 +296,7 @@ impl App {
             quality: 85,
             scan: ScanUi::new(),
             right_tab: RightTab::Result,
-            ocr_on_export: false,
+            last_export: ExportKind::Pdf,
             ocr_cfg: ocr::load_config(),
             ocr_models: None,
             ocr_models_loading: false,
@@ -504,12 +520,12 @@ impl App {
         if self.pages.is_empty() || self.export.is_some() {
             return;
         }
-        let needs_ocr = kind == ExportKind::Text || (kind == ExportKind::Pdf && self.ocr_on_export);
+        let needs_ocr = matches!(kind, ExportKind::Text | ExportKind::SearchablePdf);
         if needs_ocr && !self.ensure_ocr_ready() {
             return;
         }
         let target = match kind {
-            ExportKind::Pdf => rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name("scan.pdf").save_file(),
+            ExportKind::Pdf | ExportKind::SearchablePdf => rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name("scan.pdf").save_file(),
             ExportKind::Text => rfd::FileDialog::new().add_filter("Markdown", &["md", "txt"]).set_file_name("scan.md").save_file(),
             ExportKind::Jpeg | ExportKind::Png => {
                 let (label, ext) = if kind == ExportKind::Jpeg { ("JPEG", "jpg") } else { ("PNG", "png") };
@@ -523,6 +539,7 @@ impl App {
             }
         };
         let Some(target) = target else { return };
+        self.last_export = kind;
 
         struct Job {
             source: Arc<RgbImage>,
@@ -577,7 +594,7 @@ impl App {
                     .collect();
                 let (pages, texts): (Vec<PageImage>, Vec<Option<OcrPage>>) = results.into_iter().unzip();
                 let mut msg = match kind {
-                    ExportKind::Pdf => {
+                    ExportKind::Pdf | ExportKind::SearchablePdf => {
                         let bytes = write_pdf(&pages, &texts, page_size, quality)?;
                         std::fs::write(&target, &bytes)?;
                         let searchable = if client.is_some() { "searchable, " } else { "" };
@@ -959,7 +976,7 @@ impl App {
             self.open_scan_dialog(ctx);
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::E)) {
-            self.start_export(ctx, ExportKind::Pdf);
+            self.start_export(ctx, self.last_export);
         }
         if ctx.egui_wants_keyboard_input() || self.pages.is_empty() {
             return;
@@ -990,19 +1007,21 @@ impl App {
                 self.open_dialog(&ctx);
             }
             let can_export = !self.pages.is_empty() && self.export.is_none() && self.loading == 0;
-            if ui.add_enabled(can_export, egui::Button::new("💾 Export PDF…")).on_hover_text("Ctrl+E").clicked() {
-                self.start_export(&ctx, ExportKind::Pdf);
-            }
-            ui.checkbox(&mut self.ocr_on_export, "Searchable (OCR)")
-                .on_hover_text("Recognise text locally and embed it, so the PDF can be searched and copied");
-            if ui.add_enabled(can_export, egui::Button::new("🖼 JPG…")).on_hover_text("Export pages as JPEG images (uses the JPEG quality setting)").clicked() {
-                self.start_export(&ctx, ExportKind::Jpeg);
-            }
-            if ui.add_enabled(can_export, egui::Button::new("🖼 PNG…")).on_hover_text("Export pages as lossless PNG images").clicked() {
-                self.start_export(&ctx, ExportKind::Png);
-            }
-            if ui.add_enabled(can_export, egui::Button::new("📝 Text…")).on_hover_text("Export recognised text as Markdown").clicked() {
-                self.start_export(&ctx, ExportKind::Text);
+            let mut chosen = None;
+            ui.add_enabled_ui(can_export, |ui| {
+                ui.menu_button("💾 Save as…", |ui| {
+                    for (kind, label, hint) in ExportKind::MENU {
+                        if ui.button(label).on_hover_text(hint).clicked() {
+                            chosen = Some(kind);
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(format!("Save the pages (Ctrl+E repeats {})", self.last_export.label().trim_end_matches('…')));
+            });
+            if let Some(kind) = chosen {
+                self.start_export(&ctx, kind);
             }
             ui.separator();
             ui.label("Page:");
