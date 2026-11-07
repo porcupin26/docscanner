@@ -1,6 +1,6 @@
 # Maintainer: Porcupin <porcupin26@proton.me>
 pkgname=docscanner
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Document scanner: photos and scanner pages to clean, searchable PDFs"
 arch=('x86_64' 'aarch64')

@@ -1,6 +1,6 @@
 [package]
 name = "docscanner"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Phone-photo to clean PDF document scanner: edge detection, perspective correction, shadow removal, filters"
 repository = "https://github.com/porcupin26/docscanner"

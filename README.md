@@ -57,7 +57,7 @@ cargo run --release --bin docscanner-gui [photos...]
 - Pick a filter per page (or *apply to all*), rotate, toggle *Straighten text* — the
   result pane updates live.
 - Reorder/remove pages in the sidebar (↑/↓ to navigate, Del to remove).
-- **Export PDF…** (Ctrl+E), **Images…** or **Text…** with page size, DPI and JPEG quality from the toolbar.
+- **Export PDF…** (Ctrl+E), **JPG…**, **PNG…** or **Text…** (several pages are saved as `name-001.jpg`, `name-002.jpg`, …) with page size, DPI and JPEG quality from the toolbar.
 - **OCR (local)**: the *🔤 Text* tab transcribes a page on your machine. Tick *Searchable (OCR)*
   to embed an invisible text layer so the PDF can be searched and copied from. ⚙ picks the mode
   (Best = Tesseract + a local vision model via Ollama, Fast = Tesseract only), the model and the

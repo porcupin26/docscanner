@@ -95,8 +95,26 @@ enum Msg {
 #[derive(Clone, Copy, PartialEq)]
 enum ExportKind {
     Pdf,
-    Images,
+    Jpeg,
+    Png,
     Text,
+}
+
+impl ExportKind {
+    fn image_ext(self) -> Option<&'static str> {
+        match self {
+            ExportKind::Jpeg => Some("jpg"),
+            ExportKind::Png => Some("png"),
+            _ => None,
+        }
+    }
+}
+
+/// Where page `i` of `count` goes: the chosen file for a single page, otherwise `name-001.ext`, `name-002.ext`, … next to it.
+fn image_path(chosen: &Path, ext: &str, i: usize, count: usize) -> PathBuf {
+    let stem = chosen.file_stem().and_then(|s| s.to_str()).unwrap_or("scan");
+    let name = if count == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{:03}.{ext}", i + 1) };
+    chosen.with_file_name(name)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -493,7 +511,16 @@ impl App {
         let target = match kind {
             ExportKind::Pdf => rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name("scan.pdf").save_file(),
             ExportKind::Text => rfd::FileDialog::new().add_filter("Markdown", &["md", "txt"]).set_file_name("scan.md").save_file(),
-            ExportKind::Images => rfd::FileDialog::new().set_title("Folder for page images").pick_folder(),
+            ExportKind::Jpeg | ExportKind::Png => {
+                let (label, ext) = if kind == ExportKind::Jpeg { ("JPEG", "jpg") } else { ("PNG", "png") };
+                let exts: &[&str] = if kind == ExportKind::Jpeg { &["jpg", "jpeg"] } else { &["png"] };
+                let title = if self.pages.len() == 1 {
+                    format!("Save page as {label}")
+                } else {
+                    format!("Save {} pages as {label} (numbered -001, -002, …)", self.pages.len())
+                };
+                rfd::FileDialog::new().set_title(title).add_filter(label, exts).set_file_name(format!("scan.{ext}")).save_file()
+            }
         };
         let Some(target) = target else { return };
 
@@ -560,19 +587,29 @@ impl App {
                         std::fs::write(&target, markdown_document(&texts))?;
                         format!("Saved text of {} pages to {}", pages.len(), target.display())
                     }
-                    ExportKind::Images => {
-                        for (i, page) in pages.iter().enumerate() {
-                            let path = target.join(format!(
-                                "page-{:03}.{}",
-                                i + 1,
-                                if matches!(page, PageImage::Bilevel(_)) { "png" } else { "jpg" }
-                            ));
-                            match page {
-                                PageImage::Bilevel(img) => img.save(&path)?,
-                                _ => std::fs::write(&path, encode_jpeg(page, quality)?)?,
+                    ExportKind::Jpeg | ExportKind::Png => {
+                        let ext = kind.image_ext().unwrap();
+                        let paths: Vec<PathBuf> = (0..pages.len()).map(|i| image_path(&target, ext, i, pages.len())).collect();
+                        for (page, path) in pages.iter().zip(&paths) {
+                            if kind == ExportKind::Jpeg {
+                                std::fs::write(path, encode_jpeg(page, quality)?)?;
+                            } else {
+                                match page {
+                                    PageImage::Color(img) => img.save(path)?,
+                                    PageImage::Gray(img) | PageImage::Bilevel(img) => img.save(path)?,
+                                }
                             }
                         }
-                        format!("Saved {} page images to {}", pages.len(), target.display())
+                        match paths.as_slice() {
+                            [one] => format!("Saved {}", one.display()),
+                            [first, .., last] => format!(
+                                "Saved {} pages as {} … {}",
+                                paths.len(),
+                                first.display(),
+                                last.file_name().unwrap_or_default().to_string_lossy()
+                            ),
+                            [] => unreachable!("export needs at least one page"),
+                        }
                     }
                 };
                 let failures = failures.lock().unwrap();
@@ -958,8 +995,11 @@ impl App {
             }
             ui.checkbox(&mut self.ocr_on_export, "Searchable (OCR)")
                 .on_hover_text("Recognise text locally and embed it, so the PDF can be searched and copied");
-            if ui.add_enabled(can_export, egui::Button::new("🖼 Images…")).on_hover_text("Export page images").clicked() {
-                self.start_export(&ctx, ExportKind::Images);
+            if ui.add_enabled(can_export, egui::Button::new("🖼 JPG…")).on_hover_text("Export pages as JPEG images (uses the JPEG quality setting)").clicked() {
+                self.start_export(&ctx, ExportKind::Jpeg);
+            }
+            if ui.add_enabled(can_export, egui::Button::new("🖼 PNG…")).on_hover_text("Export pages as lossless PNG images").clicked() {
+                self.start_export(&ctx, ExportKind::Png);
             }
             if ui.add_enabled(can_export, egui::Button::new("📝 Text…")).on_hover_text("Export recognised text as Markdown").clicked() {
                 self.start_export(&ctx, ExportKind::Text);
@@ -1329,4 +1369,19 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("DocScanner", options, Box::new(move |cc| Ok(Box::new(App::new(cc, files)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_export_names() {
+        let chosen = Path::new("/out/receipt.jpg");
+        assert_eq!(image_path(chosen, "jpg", 0, 1), Path::new("/out/receipt.jpg"));
+        assert_eq!(image_path(chosen, "jpg", 0, 3), Path::new("/out/receipt-001.jpg"));
+        assert_eq!(image_path(chosen, "jpg", 2, 3), Path::new("/out/receipt-003.jpg"));
+        // A name typed without (or with another) extension still gets the format's extension.
+        assert_eq!(image_path(Path::new("/out/receipt"), "png", 0, 1), Path::new("/out/receipt.png"));
+    }
 }
