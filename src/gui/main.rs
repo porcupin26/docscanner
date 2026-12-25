@@ -965,7 +965,7 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
             self.load_files(ctx, dropped);
         }
@@ -1054,7 +1054,7 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (i, p) in self.pages.iter().enumerate() {
                 let tex = p.preview.as_ref().unwrap_or(&p.source_tex);
-                let [tw, th] = tex.size().map(|v| v as f32);
+                let [tw, th] = tex.resolution().map(|v| v as f32);
                 let width = ui.available_width() - 8.0;
                 let size = Vec2::new(width, (width * th / tw).min(width * 1.6));
                 let selected = i == self.selected;
@@ -1171,7 +1171,7 @@ impl App {
         let mut active = None;
         for i in 0..4 {
             let pos = to_screen(p.quad[i]);
-            let r = ui.interact(Rect::from_center_size(pos, Vec2::splat(30.0)), ui.id().with(("corner", p.id, i)), Sense::drag());
+            let r = ui.interact(Rect::from_center_size(pos, Vec2::splat(30.0)), ui.scope_id().with(("corner", p.id, i)), Sense::drag());
             if r.dragged() {
                 let d = r.drag_delta() / scale;
                 p.quad[i].x = (p.quad[i].x + d.x as f64).clamp(0.0, sw as f64 - 1.0);
@@ -1225,7 +1225,7 @@ impl App {
         let area = resp.rect.shrink(12.0);
         match &p.preview {
             Some(tex) => {
-                let [w, h] = tex.size().map(|v| v as f32);
+                let [w, h] = tex.resolution().map(|v| v as f32);
                 let (r, _) = fit_rect(area, w, h);
                 painter.rect_filled(r.expand(1.0), 0.0, Color32::from_gray(40));
                 painter.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
