@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use clap::ValueEnum;
 use image::{imageops, DynamicImage, ImageFormat};
 use serde_json::{json, Value};
@@ -130,25 +130,47 @@ pub fn tesseract_languages() -> Result<Vec<String>> {
 }
 
 fn agent(timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(timeout).build()
+    // ureq picks up proxies from the environment by default; pages must not leave this computer.
+    ureq::Agent::config_builder().timeout_global(Some(timeout)).proxy(None).build().into()
+}
+
+/// Sends a chat request to Ollama, retrying without `think` for models that reject it.
+fn chat(a: &ureq::Agent, url: &str, mut body: Value) -> Result<Value> {
+    let send = |body: &Value| {
+        // Ollama explains failures in the response body, so handle error statuses here.
+        a.post(format!("{url}/api/chat")).config().http_status_as_error(false).build().send_json(body)
+    };
+    let mut resp = send(&body);
+    if resp.as_ref().is_ok_and(|r| r.status() == 400) {
+        body.as_object_mut().unwrap().remove("think");
+        resp = send(&body);
+    }
+    let mut r = resp.map_err(|e| anyhow!("Ollama is not reachable at {url}: {e}"))?;
+    let status = r.status();
+    if !status.is_success() {
+        let msg = r.body_mut().read_json::<Value>().ok().and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_default();
+        bail!("Ollama error {}: {msg}", status.as_u16());
+    }
+    Ok(r.body_mut().read_json()?)
 }
 
 /// Locally installed Ollama models that accept images (remote `:cloud` models are skipped).
 pub fn vision_models(url: &str) -> Result<Vec<String>> {
     let a = agent(Duration::from_secs(10));
     let tags: Value = a
-        .get(&format!("{url}/api/tags"))
+        .get(format!("{url}/api/tags"))
         .call()
         .with_context(|| format!("Ollama is not reachable at {url}"))?
-        .into_json()?;
+        .body_mut()
+        .read_json()?;
     let mut models = Vec::new();
     for m in tags["models"].as_array().map(|a| a.as_slice()).unwrap_or_default() {
         let Some(name) = m["name"].as_str() else { continue };
         if name.ends_with(":cloud") || name.ends_with("-cloud") || m.get("remote_host").is_some() {
             continue;
         }
-        let info: Value = match a.post(&format!("{url}/api/show")).send_json(json!({ "model": name })) {
-            Ok(r) => r.into_json().unwrap_or_default(),
+        let info: Value = match a.post(format!("{url}/api/show")).send_json(json!({ "model": name })) {
+            Ok(mut r) => r.body_mut().read_json().unwrap_or_default(),
             Err(_) => continue,
         };
         let vision = info["capabilities"].as_array().is_some_and(|c| c.iter().any(|v| v == "vision"));
@@ -286,7 +308,7 @@ impl OcrEngine {
             },
             92,
         )?;
-        let mut body = json!({
+        let body = json!({
             "model": model,
             "stream": false,
             "think": false,
@@ -295,23 +317,7 @@ impl OcrEngine {
         });
         let _gpu = VLM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let a = agent(Duration::from_secs(900));
-        let send = |body: &Value| a.post(&format!("{url}/api/chat")).send_json(body.clone());
-        let resp = match send(&body) {
-            // Models without a thinking switch reject the `think` field.
-            Err(ureq::Error::Status(400, _)) => {
-                body.as_object_mut().unwrap().remove("think");
-                send(&body)
-            }
-            r => r,
-        };
-        let v: Value = match resp {
-            Ok(r) => r.into_json()?,
-            Err(ureq::Error::Status(code, r)) => {
-                let msg = r.into_json::<Value>().ok().and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_default();
-                bail!("Ollama error {code}: {msg}");
-            }
-            Err(e) => bail!("Ollama is not reachable at {url}: {e}"),
-        };
+        let v = chat(&a, url, body)?;
         let md = clean_markdown(v["message"]["content"].as_str().unwrap_or_default());
         if md.is_empty() {
             bail!("{model} returned no text");
@@ -361,6 +367,68 @@ pub fn markdown_document(ocr: &[Option<OcrPage>]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serves canned HTTP responses in order and returns the request bodies it received.
+    fn fake_ollama(replies: Vec<(u16, &'static str)>) -> (String, std::thread::JoinHandle<Vec<Value>>) {
+        use std::io::{BufRead, BufReader, Read};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, reply) in replies {
+                let mut r = BufReader::new(listener.accept().unwrap().0);
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                seen.push(serde_json::from_slice(&body).unwrap_or_default());
+                write!(r.get_mut(), "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            }
+            seen
+        });
+        (url, server)
+    }
+
+    #[test]
+    fn chat_retries_without_think_when_rejected() {
+        let (url, server) = fake_ollama(vec![(400, r#"{"error":"no thinking"}"#), (200, r#"{"message":{"content":"hi"}}"#)]);
+        let v = chat(&agent(Duration::from_secs(5)), &url, json!({ "model": "m", "think": false })).unwrap();
+        assert_eq!(v["message"]["content"], "hi");
+        assert_eq!(server.join().unwrap(), vec![json!({ "model": "m", "think": false }), json!({ "model": "m" })]);
+    }
+
+    #[test]
+    fn chat_reports_ollama_error_message() {
+        let (url, server) = fake_ollama(vec![(404, r#"{"error":"model not found"}"#)]);
+        let e = chat(&agent(Duration::from_secs(5)), &url, json!({ "model": "m" })).unwrap_err();
+        assert_eq!(e.to_string(), "Ollama error 404: model not found");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn lists_only_local_vision_models() {
+        let (url, server) = fake_ollama(vec![
+            (200, r#"{"models":[{"name":"x:cloud"},{"name":"text"},{"name":"eyes"}]}"#),
+            (200, r#"{"capabilities":["completion"]}"#),
+            (200, r#"{"capabilities":["completion","vision"]}"#),
+        ]);
+        assert_eq!(vision_models(&url).unwrap(), vec!["eyes"]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn agent_ignores_environment_proxies() {
+        assert!(agent(Duration::from_secs(1)).config().proxy().is_none());
+    }
 
     #[test]
     fn base64_matches_rfc4648() {
